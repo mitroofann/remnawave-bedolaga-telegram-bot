@@ -1497,7 +1497,10 @@ async def extend_subscription(
     # бесплатного доступа — сообщаем пользователю, что нужно обновить подписку в приложении.
     if _was_in_free_window and days > 0:
         try:
+            from app.database.crud.user import get_user_by_id
+            from app.localization.texts import get_texts
             from app.services.notification_delivery_service import notification_delivery_service
+            from app.utils.miniapp_buttons import build_miniapp_or_callback_button
 
             user = await get_user_by_id(db, subscription.user_id)
             if user:
