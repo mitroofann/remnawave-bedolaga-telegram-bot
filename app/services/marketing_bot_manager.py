@@ -4,7 +4,13 @@ import asyncio
 
 import structlog
 from aiogram import Bot, Dispatcher, types
-from aiogram.exceptions import TelegramBadRequest, TelegramUnauthorizedError
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+    TelegramUnauthorizedError,
+)
 from aiogram.types import BufferedInputFile
 from aiogram.utils.backoff import BackoffConfig
 from sqlalchemy import select
@@ -33,6 +39,29 @@ POLLING_RESTART_DELAY_SECONDS = 5
 
 # Сколько ждём штатной остановки поллинга, прежде чем оборвать задачу.
 POLLING_STOP_TIMEOUT_SECONDS = 10.0
+
+# Отправка приветственного сообщения — единственная работа маркетингового бота,
+# и потерять её легко: соединение до api.telegram.org периодически обрывается
+# («Connection reset by peer», 3-50 раз в день на этом сервере). Без ретрая
+# такой обрыв — это молчание в ответ на /start живого человека, поэтому
+# транзиентные сбои повторяем. Не транзиентные (403, 400, отозванный токен)
+# не повторяем: от повтора они не пройдут, а в лог попадут один раз.
+REPLY_MAX_ATTEMPTS = 3
+REPLY_BACKOFF_BASE_SECONDS = 1.0
+REPLY_BACKOFF_MAX_SECONDS = 4.0
+
+# Flood control: Telegram сам говорит, сколько ждать. Дольше этого в ответ на
+# /start ждать бессмысленно — человек уже ушёл, так что cap как в админ-чате.
+REPLY_RETRY_AFTER_MAX_SECONDS = 30
+
+
+class _ReplyNotDelivered(Exception):
+    """Приветствие не удалось отправить после всех попыток."""
+
+
+def _reply_backoff_seconds(attempt: int) -> float:
+    """Пауза перед повтором: 1s, 2s, 4s — с потолком."""
+    return min(REPLY_BACKOFF_BASE_SECONDS * (2 ** (attempt - 1)), REPLY_BACKOFF_MAX_SECONDS)
 
 
 async def _download_image(image_url: str) -> bytes | None:
@@ -119,54 +148,7 @@ class MarketingBotInstance:
             async def handle_any_message(message: types.Message):
                 """Reply with welcome message + image to any incoming message."""
                 try:
-                    # Prepare reply markup if button is configured
-                    reply_markup = None
-                    if self.button_text and self.button_url:
-                        from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-
-                        keyboard = InlineKeyboardMarkup(
-                            inline_keyboard=[[InlineKeyboardButton(text=self.button_text, url=self.button_url)]]
-                        )
-                        reply_markup = keyboard
-
-                    if self.image_url:
-                        try:
-                            await message.answer_photo(
-                                photo=self.image_url,
-                                caption=self.welcome_message,
-                                parse_mode='HTML',
-                                reply_markup=reply_markup,
-                            )
-                        except TelegramBadRequest as e:
-                            # Серверы Telegram не смогли скачать картинку по URL —
-                            # качаем сами и шлём байтами; при неудаче остаётся текст.
-                            logger.warning(
-                                'Marketing bot image URL rejected by Telegram, falling back to upload',
-                                bot_id=self.bot_id,
-                                name=self.name,
-                                image_url=self.image_url,
-                                error=str(e),
-                            )
-                            data = await _download_image(self.image_url)
-                            if data is not None:
-                                await message.answer_photo(
-                                    photo=BufferedInputFile(data, filename='image.jpg'),
-                                    caption=self.welcome_message,
-                                    parse_mode='HTML',
-                                    reply_markup=reply_markup,
-                                )
-                            else:
-                                await message.answer(
-                                    text=self.welcome_message,
-                                    parse_mode='HTML',
-                                    reply_markup=reply_markup,
-                                )
-                    else:
-                        await message.answer(
-                            text=self.welcome_message,
-                            parse_mode='HTML',
-                            reply_markup=reply_markup,
-                        )
+                    await self._send_welcome(message)
                 except Exception as e:
                     logger.error(
                         'Failed to send marketing bot reply',
@@ -207,6 +189,140 @@ class MarketingBotInstance:
         except Exception as e:
             logger.error('Failed to start marketing bot', bot_id=self.bot_id, name=self.name, error=str(e))
             await self.stop()
+
+    async def _send_welcome(self, message: types.Message) -> None:
+        """Отправляет приветствие, повторяя транзиентные сбои доставки.
+
+        Обрыв соединения до api.telegram.org или 5xx от Telegram — не повод
+        оставить человека без ответа: такие сбои уходят на второй-третий заход.
+        """
+        reply_markup = None
+        if self.button_text and self.button_url:
+            from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+            reply_markup = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text=self.button_text, url=self.button_url)]]
+            )
+
+        if self.image_url:
+            await self._send_with_retry(
+                message,
+                lambda: message.answer_photo(
+                    photo=self.image_url,
+                    caption=self.welcome_message,
+                    parse_mode='HTML',
+                    reply_markup=reply_markup,
+                ),
+                allow_image_fallback=True,
+            )
+        else:
+            await self._send_with_retry(
+                message,
+                lambda: message.answer(
+                    text=self.welcome_message,
+                    parse_mode='HTML',
+                    reply_markup=reply_markup,
+                ),
+            )
+
+    async def _send_with_retry(self, message: types.Message, send, *, allow_image_fallback: bool = False) -> None:
+        """Выполняет ``send()``, повторяя только транзиентные ошибки.
+
+        ``allow_image_fallback`` — для первого захода с картинкой по URL: если
+        Telegram не смог скачать её сам, вместо повтора отправляем текст (или
+        картинку байтами). Ошибка не транзиентная, повтор её не исправит.
+        """
+        last_error: Exception | None = None
+
+        for attempt in range(1, REPLY_MAX_ATTEMPTS + 1):
+            try:
+                await send()
+                return
+
+            except TelegramRetryAfter as e:
+                # Flood control: Telegram сам называет паузу.
+                retry_after = min(max(1, int(getattr(e, 'retry_after', 1))), REPLY_RETRY_AFTER_MAX_SECONDS)
+                last_error = e
+                logger.warning(
+                    'Marketing bot reply hit flood control',
+                    bot_id=self.bot_id,
+                    name=self.name,
+                    retry_after=retry_after,
+                    attempt=attempt,
+                )
+                if attempt < REPLY_MAX_ATTEMPTS:
+                    await asyncio.sleep(retry_after)
+
+            except (TelegramNetworkError, TelegramServerError) as e:
+                last_error = e
+                delay = _reply_backoff_seconds(attempt)
+                logger.warning(
+                    'Marketing bot reply failed, retrying',
+                    bot_id=self.bot_id,
+                    name=self.name,
+                    error=str(e),
+                    error_type=type(e).__name__,
+                    attempt=attempt,
+                    retry_in=delay,
+                )
+                if attempt < REPLY_MAX_ATTEMPTS:
+                    await asyncio.sleep(delay)
+
+            except TelegramBadRequest as e:
+                if allow_image_fallback:
+                    # Telegram не смог скачать картинку по URL — отдаём её
+                    # байтами, а если не вышло, хотя бы текст.
+                    logger.warning(
+                        'Marketing bot image URL rejected by Telegram, falling back to upload',
+                        bot_id=self.bot_id,
+                        name=self.name,
+                        image_url=self.image_url,
+                        error=str(e),
+                    )
+                    await self._send_image_fallback(message)
+                    return
+                # Битый HTML в приветствии или неверный chat_id — повтор не поможет.
+                raise
+
+            except Exception:
+                # 403 (заблокировали), 401 (токен отозван) и прочее — не транзиентно.
+                raise
+
+        # Все попытки исчерпаны. Забираем исключение из цепочки, чтобы лог
+        # выше показал настоящую причину, а не нашу обёртку.
+        raise _ReplyNotDelivered(f'not delivered after {REPLY_MAX_ATTEMPTS} attempts') from last_error
+
+    async def _send_image_fallback(self, message: types.Message) -> None:
+        """Шлёт картинку байтами, а если не вышло — хотя бы текст."""
+        reply_markup = None
+        if self.button_text and self.button_url:
+            from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+            reply_markup = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text=self.button_text, url=self.button_url)]]
+            )
+
+        data = await _download_image(self.image_url) if self.image_url else None
+        if data is not None:
+            await self._send_with_retry(
+                message,
+                lambda: message.answer_photo(
+                    photo=BufferedInputFile(data, filename='image.jpg'),
+                    caption=self.welcome_message,
+                    parse_mode='HTML',
+                    reply_markup=reply_markup,
+                ),
+            )
+            return
+
+        await self._send_with_retry(
+            message,
+            lambda: message.answer(
+                text=self.welcome_message,
+                parse_mode='HTML',
+                reply_markup=reply_markup,
+            ),
+        )
 
     async def _run_polling(self):
         """Run polling loop (restarts on errors)."""
