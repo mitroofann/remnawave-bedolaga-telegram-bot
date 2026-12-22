@@ -375,15 +375,6 @@ class Settings(BaseSettings):
     CUSTOM_RICH_MENU_ENABLED: bool = True
     CUSTOM_MAIN_MENU_LAYOUT_ENABLED: bool = True
     CUSTOM_TARIFF_MINIAPP_BUTTON_ENABLED: bool = True
-    # При исчерпании трафика гасить настроенные в тарифе сквады (а не переводить в LIMITED):
-    # остальные серверы продолжают работать, подписка остаётся ACTIVE. Сквады возвращаются
-    # при ресете трафика / докупке / смене тарифа. См. traffic_limit_squad_service.
-    CUSTOM_TRAFFIC_LIMIT_SQUAD_ENABLED: bool = True
-    # При истечении подписки снимать у юзера все сквады в панели (ветка A), чтобы RemnaWave
-    # показывала корректное «подписка истекла», а не мёртвые хосты. Пер-тариф можно вместо
-    # этого выдать free-сквад и держать доступ N дней (ветка B, поля тарифа expire_free_squads
-    # + expire_free_days). Сквады возвращаются при продлении/смене тарифа. См. expire_squad_service.
-    CUSTOM_EXPIRE_CLEAR_SQUADS_ENABLED: bool = True
 
     # Режим продаж подписок:
     # - classic: классический режим (выбор серверов, трафика, устройств, периода отдельно)
@@ -561,10 +552,6 @@ class Settings(BaseSettings):
     AUTOPAY_FAIL_REPEAT_INTERVAL_HOURS: int = 0
 
     SUBSCRIPTION_RENEWAL_BALANCE_THRESHOLD_KOPEKS: int = 20000
-
-    # Интервал отдельного fallback-сканера истечения сквадов (секунды).
-    # Не зависит от общего часового мониторинга: нужен быстрый A/B fallback, если webhook не пришёл.
-    EXPIRE_SQUADS_CHECK_INTERVAL_SECONDS: int = 60
 
     MONITORING_INTERVAL: int = 60
     # Жёсткий per-send таймаут (сек) на отправку уведомлений из MonitoringService.

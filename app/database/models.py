@@ -2065,19 +2065,6 @@ class Tariff(Base):
     # Внешний сквад RemnaWave (UUID) — назначается пользователю при создании подписки
     external_squad_uuid = Column(String(255), nullable=True, default=None)
 
-    # [Форк] Сквады (UUID), которые гасятся у юзера при исчерпании трафика
-    # (CUSTOM_TRAFFIC_LIMIT_SQUAD_ENABLED). Остальные сквады тарифа продолжают работать,
-    # подписка остаётся ACTIVE. Пустой список = гашение не настроено для тарифа.
-    limit_disabled_squads = Column(JSON, default=list)
-
-    # [Форк] Фича «free-сквад при истечении подписки» (CUSTOM_EXPIRE_CLEAR_SQUADS_ENABLED, ветка B).
-    # UUID сквадов, которые ставятся юзеру ВМЕСТО его реальных при истечении подписки (можно
-    # несколько). Пустой список = ветка B выключена для тарифа → работает ветка A (снять все сквады).
-    expire_free_squads = Column(JSON, default=list)
-    # Сколько дней доступен free-сквад после истечения (панельный expireAt = now + N дней).
-    # 0 = ветка B выключена (парно с expire_free_squads: работает только если оба заданы).
-    expire_free_days = Column(Integer, default=0, server_default='0', nullable=False)
-
     created_at = Column(AwareDateTime(), default=func.now())
     updated_at = Column(AwareDateTime(), default=func.now(), onupdate=func.now())
 
@@ -2520,27 +2507,6 @@ class Subscription(Base):
 
     connected_squads = Column(JSON, default=list)
 
-    # [Форк] Фича «гашение сквада при лимите трафика» (CUSTOM_TRAFFIC_LIMIT_SQUAD_ENABLED).
-    # Сквады, снятые у юзера из-за исчерпания трафика (перенесены сюда из connected_squads).
-    # Пустой список = фича неактивна для этой подписки. При восстановлении (ресет/докупка/
-    # смена тарифа) сквады возвращаются в connected_squads, поле очищается.
-    traffic_limit_disabled_squads = Column(JSON, default=list)
-    # Поднятый ПАНЕЛЬНЫЙ лимит трафика (в байтах) на время гашения сквада = used + буфер.
-    # Хранится точно, чтобы монитор при каждом синке пушил ровно то же значение и панель не
-    # выбила юзера повторно. subscription.traffic_limit_gb НЕ меняется (в боте видно тарифный
-    # лимит). None = сквады не гасились. См. traffic_limit_squad_service.panel_traffic_limit_bytes.
-    traffic_limit_panel_bytes = Column(BigInteger, nullable=True)
-
-    # [Форк] Фича «снятие сквадов при истечении подписки» (CUSTOM_EXPIRE_CLEAR_SQUADS_ENABLED
-    # + пер-тариф free-сквад). Оригинальные сквады юзера, отложенные при истечении (и для A —
-    # снять все сквады, и для B — free-сквад). Непустой список = фича активна для подписки.
-    # При продлении/смене тарифа возвращаются в connected_squads, поле очищается.
-    expire_disabled_squads = Column(JSON, default=list)
-    # Панельный expireAt (now + expire_free_days), который мы запушили в панель во время free-окна
-    # (фича B). Одновременно маркер, что free-окно активно. None = фича A / free-окно неактивно.
-    # Реальный subscription.end_date НЕ трогаем — это только панельный сдвиг доступа.
-    expire_free_until = Column(AwareDateTime(), nullable=True)
-
     autopay_enabled = Column(Boolean, default=False)
     autopay_days_before = Column(Integer, default=3)
     # NULL → fall back to settings.DEFAULT_AUTOPAY_PERIOD_DAYS, then tariff shortest period
@@ -2723,16 +2689,8 @@ class Subscription(Base):
         return min((used / self.traffic_limit_gb) * 100, 100.0)
 
     def extend_subscription(self, days: int):
-        # [Форк] Выход из free-окна (expire_squad_service ветка B) / возврат отложенных при
-        # истечении сквадов (ветка A): база строго now, остаток бесплатных дней не прибавляется
-        # к оплаченному периоду (иначе 30 + остаток free вместо 30).
-        from app.services import expire_squad_service as _exp_squad_svc
-
-        _leaving_free_window = _exp_squad_svc.is_free_window_active(self) or _exp_squad_svc.has_expire_disabled_squads(
-            self
-        )
         end = _aware(self.end_date)
-        if end and end > datetime.now(UTC) and not _leaving_free_window:
+        if end and end > datetime.now(UTC):
             self.end_date = end + timedelta(days=days)
         else:
             self.end_date = datetime.now(UTC) + timedelta(days=days)
@@ -2776,6 +2734,19 @@ class Subscription(Base):
         if self.status != SubscriptionStatus.ACTIVE.value:
             return False
         return True
+
+
+class SubscriptionSquadRestoreQueue(Base):
+    """Durable panel-sync work created while removing legacy squad features."""
+
+    __tablename__ = 'subscription_squad_restore_queue'
+
+    subscription_id = Column(
+        Integer,
+        ForeignKey('subscriptions.id', ondelete='CASCADE'),
+        primary_key=True,
+    )
+    created_at = Column(AwareDateTime(), server_default=func.now(), nullable=False)
 
 
 class GraceAccessSessionModel(Base):

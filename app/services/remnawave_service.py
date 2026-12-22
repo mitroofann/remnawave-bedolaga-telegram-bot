@@ -2082,13 +2082,6 @@ class RemnaWaveService:
             )
 
             # Match and update
-            # [Форк] Подписки, которым вместо LIMITED нужно погасить лимит-сквады.
-            # Собираем в цикле, обрабатываем ПОСЛЕ финального commit (панельный push
-            # нельзя делать в середине батча). См. traffic_limit_squad_service.
-            limit_squad_candidates: list[int] = []
-            # [Форк] Подписки, которым при истечении нужно снять сквады (ветка A) или выдать
-            # free-сквад (ветка B). См. expire_squad_service. Обрабатываем так же после commit.
-            expire_squad_candidates: list[int] = []
             for panel_user in panel_users:
                 panel_user_id = _normalize_panel_user_id(panel_user.get('id'))
                 if panel_user_id is None:
@@ -2272,19 +2265,9 @@ class RemnaWaveService:
                                 SubscriptionStatus.ACTIVE.value,
                                 SubscriptionStatus.TRIAL.value,
                             ):
-                                # [Форк] Фича гашения сквада: вместо LIMITED — снять
-                                # настроенные в тарифе сквады, оставив подписку ACTIVE.
-                                from app.services import traffic_limit_squad_service as _tls
-
-                                if _tls.should_disable_on_panel_limit(subscription):
-                                    if not _tls.has_disabled_squads(subscription):
-                                        # Отложенная обработка после батч-коммита.
-                                        limit_squad_candidates.append(subscription.id)
-                                    # Статус НЕ трогаем — остаётся ACTIVE.
-                                else:
-                                    subscription.status = SubscriptionStatus.LIMITED.value
-                                    subscription.grace_candidate_reason = 'limited'
-                                    subscription.grace_candidate_at = now
+                                subscription.status = SubscriptionStatus.LIMITED.value
+                                subscription.grace_candidate_reason = 'limited'
+                                subscription.grace_candidate_at = now
                         elif panel_status == 'EXPIRED' and subscription.end_date:
                             local_end = self._local_to_utc(subscription.end_date)
                             if local_end <= now and subscription.status in (
@@ -2292,22 +2275,13 @@ class RemnaWaveService:
                                 SubscriptionStatus.TRIAL.value,
                                 SubscriptionStatus.LIMITED.value,
                             ):
-                                # [Форк] Фича снятия сквадов при истечении: вместо простого флипа
-                                # в EXPIRED — снять сквады (A) / выдать free-сквад (B) после коммита.
-                                from app.services import expire_squad_service as _ess
-
-                                if _ess.should_handle_on_expiry(subscription):
-                                    if not _ess.has_expire_disabled_squads(subscription):
-                                        expire_squad_candidates.append(subscription.id)
-                                    # Статус выставит handle_expiration (EXPIRED для A, ACTIVE для B).
-                                else:
-                                    is_fresh = local_end >= now - timedelta(
-                                        minutes=settings.GRACE_ACCESS_CANDIDATE_LOOKBACK_MINUTES
-                                    )
-                                    subscription.status = SubscriptionStatus.EXPIRED.value
-                                    if is_fresh:
-                                        subscription.grace_candidate_reason = 'expired'
-                                        subscription.grace_candidate_at = now
+                                is_fresh = local_end >= now - timedelta(
+                                    minutes=settings.GRACE_ACCESS_CANDIDATE_LOOKBACK_MINUTES
+                                )
+                                subscription.status = SubscriptionStatus.EXPIRED.value
+                                if is_fresh:
+                                    subscription.grace_candidate_reason = 'expired'
+                                    subscription.grace_candidate_at = now
 
                     # traffic_limit_gb: bot is source of truth, do not overwrite from panel
 
@@ -2329,14 +2303,8 @@ class RemnaWaveService:
                                 _squad_uuids.append(_sq['uuid'])
                             elif isinstance(_sq, str):
                                 _squad_uuids.append(_sq)
-                    # [Форк] Не синхронизируем connected_squads пока сквады погашены по
-                    # лимиту (панель может отдать полный список из-за лага применения).
-                    from app.services import expire_squad_service as _ess2, traffic_limit_squad_service as _tls_sq2
-
                     if (
                         not grace_open
-                        and not _tls_sq2.has_disabled_squads(subscription)
-                        and not _ess2.has_expire_disabled_squads(subscription)
                         and _squad_uuids
                         and set(_squad_uuids) != set(subscription.connected_squads or [])
                     ):
@@ -2352,35 +2320,6 @@ class RemnaWaveService:
                     stats['errors'] += 1
 
             await db.commit()
-
-            # [Форк] Пост-обработка кандидатов на гашение лимит-сквадов (после commit,
-            # чтобы панельный push шёл вне батч-транзакции). Каждый вызов сам коммитит.
-            if limit_squad_candidates:
-                from app.services import traffic_limit_squad_service as _tls
-
-                for _sub_id in limit_squad_candidates:
-                    try:
-                        await _tls.disable_for_subscription_id(db, _sub_id)
-                    except Exception as _tls_err:
-                        logger.error(
-                            'traffic-limit-squad: ошибка гашения сквадов в sync',
-                            subscription_id=_sub_id,
-                            error=_tls_err,
-                        )
-
-            # [Форк] Пост-обработка кандидатов на снятие сквадов при истечении (после commit).
-            if expire_squad_candidates:
-                from app.services import expire_squad_service as _ess
-
-                for _sub_id in expire_squad_candidates:
-                    try:
-                        await _ess.handle_expiration_by_id(db, _sub_id)
-                    except Exception as _ess_err:
-                        logger.error(
-                            'expire-squad: ошибка обработки истечения в sync',
-                            subscription_id=_sub_id,
-                            error=_ess_err,
-                        )
 
             logger.info(
                 '🎯 [multi-tariff] Синхронизация завершена',
@@ -2529,15 +2468,7 @@ class RemnaWaveService:
             panel_status = panel_user.get('status', 'ACTIVE')
             expire_at_str = panel_user.get('expireAt', '')
 
-            # [Форк] Пока активно free-окно (expire_squad_service ветка B) мы сами запушили на
-            # панель expireAt = now + N дней, тогда как реальный end_date уже в прошлом. Панель
-            # вернёт ACTIVE + этот будущий expireAt → блок ниже затёр бы реальный end_date будущей
-            # датой = порча биллинга. Короткое замыкание: не синкаем end_date из панели во free-окне.
-            from app.services import expire_squad_service as _ess
-
-            free_window = _ess.is_free_window_active(subscription, now=self._now_utc())
-
-            if expire_at_str and not grace_open and not free_window:
+            if expire_at_str and not grace_open:
                 # expire_at приходит в UTC (naive) из _parse_remnawave_date
                 expire_at = self._parse_remnawave_date(expire_at_str)
 
@@ -2589,15 +2520,7 @@ class RemnaWaveService:
             elif panel_status == 'ACTIVE' and end_date_utc > current_time:
                 new_status = SubscriptionStatus.ACTIVE.value
             elif panel_status == 'LIMITED':
-                # [Форк] Если тариф настроен на гашение сквадов при лимите — НЕ флипаем в
-                # LIMITED: подписка остаётся ACTIVE, а сквады гасит вебхук/батч-sync
-                # (traffic_limit_squad_service). Иначе — штатный LIMITED.
-                from app.services import traffic_limit_squad_service as _tls
-
-                if _tls.should_disable_on_panel_limit(subscription):
-                    new_status = subscription.status
-                else:
-                    new_status = SubscriptionStatus.LIMITED.value
+                new_status = SubscriptionStatus.LIMITED.value
             elif panel_status == 'DISABLED':
                 new_status = SubscriptionStatus.DISABLED.value
             elif end_date_utc <= current_time:
@@ -2647,18 +2570,8 @@ class RemnaWaveService:
                     elif isinstance(squad, str):
                         panel_squad_uuids.append(squad)
 
-            # [Форк] Пока сквады погашены по лимиту трафика — не синхронизируем
-            # connected_squads из панели: панель может отдать полный список (лаг
-            # применения) и «вернуть» погашенный сквад, рассинхронив с
-            # traffic_limit_disabled_squads. Восстановление идёт своим путём.
-            from app.services import traffic_limit_squad_service as _tls_sq
-
-            # [Форк] Аналогично: пока сквады отложены при истечении (expire_squad_service, A/B)
-            # не даём панели «вернуть» реальные/затереть free-сквады через connected_squads.
             if (
                 not grace_open
-                and not _tls_sq.has_disabled_squads(subscription)
-                and not _ess.has_expire_disabled_squads(subscription)
                 and panel_squad_uuids
                 and set(panel_squad_uuids) != set(subscription.connected_squads or [])
             ):
@@ -3710,22 +3623,11 @@ class RemnaWaveService:
                             and not getattr(subscription, 'is_daily_paused', False)
                         )
 
-                        # [Форк] Ветка B: во free-окне доступ ещё активен панельно (end_date в
-                        # прошлом, expire_free_until в будущем) — не флипаем. Ветка A: применима
-                        # фича снятия сквадов — тоже не флипаем, иначе прямой флип обойдёт
-                        # handle_expiration и сквады останутся висеть; переход отдаём сканеру.
-                        from app.services import expire_squad_service as _ess_fix
-
-                        _skip_expire = _ess_fix.is_free_window_active(
-                            subscription, now=current_time
-                        ) or _ess_fix.should_handle_on_expiry(subscription)
-
                         if (
                             end_date_utc + expiry_buffer <= current_time
                             and subscription.status == SubscriptionStatus.ACTIVE.value
                             and not is_recently_updated_by_webhook(subscription)
                             and not is_active_daily
-                            and not _skip_expire
                         ):
                             time_since_expiry = current_time - end_date_utc
                             logger.warning(

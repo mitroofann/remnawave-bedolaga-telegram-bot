@@ -1107,17 +1107,8 @@ class MiniAppSubscriptionPurchaseService:
             subscription.device_limit = pricing.selection.devices
             subscription.connected_squads = pricing.selection.servers
 
-            # [Форк] Выход из free-окна (expire_squad_service ветка B) на платные сервера:
-            # база строго now, остаток бесплатных дней НЕ прибавляется (иначе 30 + остаток free
-            # вместо 30). Признак выхода — активное free-окно либо отложенные expire-сквады,
-            # которые дальше чистит update_remnawave_user (apply_restore_fields при reset_traffic).
-            from app.services import expire_squad_service as _exp_squad_svc
-
-            _leaving_free_window = _exp_squad_svc.is_free_window_active(
-                subscription, now=now
-            ) or _exp_squad_svc.has_expire_disabled_squads(subscription)
             extension_base_date = now
-            if subscription.end_date and subscription.end_date > now and not _leaving_free_window:
+            if subscription.end_date and subscription.end_date > now:
                 extension_base_date = subscription.end_date
             else:
                 subscription.start_date = now
@@ -1217,45 +1208,6 @@ class MiniAppSubscriptionPurchaseService:
                 user_id=user.id,
                 action='create' if getattr(subscription, 'remnawave_id', None) is None else 'update',
             )
-
-        # [Форк] Уведомление при выходе из free-окна: если покупка вывела подписку из
-        # бесплатного доступа — сообщаем пользователю, что нужно обновить подписку в приложении.
-        if _leaving_free_window:
-            try:
-                from app.services.notification_delivery_service import notification_delivery_service
-
-                texts = get_texts(user.language)
-                message = texts.get('SUBSCRIPTION_RENEWED_FROM_FREE')
-                if message:
-                    from aiogram.types import InlineKeyboardMarkup
-
-                    keyboard = InlineKeyboardMarkup(
-                        inline_keyboard=[
-                            [
-                                build_miniapp_or_callback_button(
-                                    text='🔄 Обновить подписку',
-                                    callback_data='refresh_subscription',
-                                )
-                            ],
-                        ]
-                    )
-                    await notification_delivery_service.send_notification(
-                        user=user,
-                        text=message,
-                        parse_mode='HTML',
-                        reply_markup=keyboard,
-                    )
-                    logger.info(
-                        '📧 Отправлено уведомление о необходимости обновить подписку (MiniApp, выход из free-окна)',
-                        subscription_id=subscription.id,
-                        user_id=user.id,
-                    )
-            except Exception as notify_err:
-                logger.warning(
-                    'Не удалось отправить уведомление о выходе из free-окна (MiniApp)',
-                    subscription_id=subscription.id,
-                    error=notify_err,
-                )
 
         transaction = await create_transaction(
             db=db,

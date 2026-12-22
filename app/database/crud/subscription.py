@@ -5,7 +5,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 
 import structlog
-from sqlalchemy import and_, case, delete, func, or_, select
+from sqlalchemy import and_, case, delete, func, select
 from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -809,19 +809,6 @@ async def replace_subscription(
     subscription.autopay_days_before = new_autopay_days_before
     subscription.updated_at = current_time
 
-    # [Форк] Замена подписки = новая активация (покупка/продление истёкшей подписки через
-    # лендинги, webapi, купоны): вернуть сквады, отложенные при истечении (expire_squad_service,
-    # ветки A/B) и по лимиту трафика, и очистить free-окно. Маркеры должны жить ровно пока
-    # подписка «погашена» фичей; без очистки expire_disabled_squads/expire_free_until остались бы
-    # непустыми после оплаты — следующий update с sync_squads=True смержил бы старые сквады,
-    # а гарды free-окна считали бы free-доступ действующим. Аналогично extend_subscription
-    # (days > 0). Поля мутируем без panel I/O — вызывающий ниже пушит полный connected_squads
-    # через create_/update_remnawave_user.
-    from app.services import expire_squad_service, traffic_limit_squad_service
-
-    traffic_limit_squad_service.apply_restore_fields(subscription)
-    expire_squad_service.apply_restore_fields(subscription)
-
     if commit:
         await db.commit()
         await db.refresh(subscription)
@@ -1132,20 +1119,6 @@ async def extend_subscription(
     # Включает переход из классического режима (tariff_id=None) в тарифный
     is_tariff_change = tariff_id is not None and (subscription.tariff_id is None or tariff_id != subscription.tariff_id)
 
-    # [Форк] Выход из free-окна (expire_squad_service ветка B) либо возврат сквадов, отложенных
-    # при истечении (ветка A), на платные сервера. Покупатель платит за тариф и должен получить
-    # РОВНО его период от текущего момента, а не текущий момент + остаток бесплатных дней —
-    # иначе получается 30 + остаток free вместо 30 (баг). Реальный end_date во free-окне
-    # в прошлом, но если он каким-то путём просочился в будущее (панельный expireAt), ветка
-    # ниже прибавила бы оплаченные дни к нему. Помечаем: было free-окно/отложенные expire-сквады
-    # → база продления = current_time, остаток не переносится. apply_restore_fields ниже
-    # (для days > 0) чистит маркеры и возвращает реальные сквады.
-    from app.services import expire_squad_service as _exp_squad_svc
-
-    _was_in_free_window = _exp_squad_svc.is_free_window_active(
-        subscription
-    ) or _exp_squad_svc.has_expire_disabled_squads(subscription)
-
     # Флаг: была ли housekeeping-ветка вызвана. Если нет — в конце прогоним
     # _housekeep_expired_purchases как fallback, чтобы истёкшие пакеты не копились
     # на путях renewal в multi-tariff (SubscriptionRenewalService и т.п.).
@@ -1161,14 +1134,6 @@ async def extend_subscription(
     if is_tariff_change:
         logger.info('🔄 Обнаружена СМЕНА тарифа', tariff_id=subscription.tariff_id, tariff_id_2=tariff_id)
 
-    if _was_in_free_window and days > 0:
-        logger.info(
-            'expire-squad: продление/смена выходит из free-окна — база now, остаток бесплатных дней не переносится',
-            subscription_id=subscription.id,
-            days=days,
-            end_date=subscription.end_date,
-        )
-
     if days < 0:
         subscription.end_date = subscription.end_date + timedelta(days=days)
         logger.info('📅 Срок подписки уменьшен', abs=abs(days), end_date=subscription.end_date)
@@ -1178,11 +1143,8 @@ async def extend_subscription(
         # TRIAL_ADD_REMAINING_DAYS_TO_PAID) ИЛИ бесплатный 0₽ тариф
         # (TARIFF_SWITCH_RESET_FREE_DAYS) — иначе наспамленные на бесплатке дни
         # бесплатно уносятся на платный тариф.
-        # [Форк] Выход из free-окна (ветка B expire_squad_service) = тоже НЕ переносим
-        # «остаток»: панельный expireAt (expire_free_until) копился бесплатно и не должен
-        # добавляться к оплаченному периоду.
         remaining_seconds = 0
-        if subscription.end_date and subscription.end_date > current_time and not _was_in_free_window:
+        if subscription.end_date and subscription.end_date > current_time:
             source_is_free = bool(
                 settings.TARIFF_SWITCH_RESET_FREE_DAYS
                 and subscription.tariff_id  # ещё старый тариф — переназначается ниже
@@ -1210,16 +1172,13 @@ async def extend_subscription(
             days=days,
             remaining_seconds=int(remaining_seconds),
         )
-    elif subscription.end_date > current_time and not _was_in_free_window:
+    elif subscription.end_date > current_time:
         # Подписка активна - просто добавляем дни к текущей дате окончания
         # БЕЗ бонусных дней (они уже учтены в end_date)
         subscription.end_date = subscription.end_date + timedelta(days=days)
         logger.info('📅 Подписка активна, добавляем дней к текущей дате окончания', days=days)
     else:
-        # Подписка истекла - начинаем с текущей даты.
-        # [Форк] Сюда же попадает выход из free-окна (ветка B): end_date в прошлом (или был
-        # затёрт будущим панельным expireAt, но _was_in_free_window=True) — база строго now,
-        # оплаченные дни НЕ прибавляются к остатку бесплатных.
+        # Подписка истекла - начинаем с текущей даты
         subscription.end_date = current_time + timedelta(days=days)
         logger.info('📅 Подписка истекла, устанавливаем новую дату окончания', days=days)
 
@@ -1249,12 +1208,8 @@ async def extend_subscription(
         subscription.status = SubscriptionStatus.ACTIVE.value
         logger.info('🔄 Статус подписки изменён с trial на ACTIVE', subscription_id=subscription.id)
     elif days > 0 and subscription.status == SubscriptionStatus.PENDING.value:
-        # [Форк] Продление оплаченной PENDING-подписки (автопокупка из корзины и т.п.).
-        # Раньше PENDING оставался PENDING: экстенд уже был вызван ПОСЛЕ списания средств
-        # (и end_date уже продлён в будущее), но статус не менялся → последующий push
-        # в RemnaWave считал подписку неактивной и сам отправлял панели DISABLED
-        # (баг «покупка из pending → подписка отключена», user 8923/sub 3596, 2026-08-27).
-        # Активируем наравне с EXPIRED/DISABLED/LIMITED/TRIAL.
+        # Paid PENDING subscriptions must become ACTIVE before the panel sync;
+        # otherwise the canonical sync writes DISABLED after payment succeeded.
         previous_status = subscription.status
         subscription.status = SubscriptionStatus.ACTIVE.value
         logger.info(
@@ -1428,16 +1383,6 @@ async def extend_subscription(
     if days > 0 and not _housekeeping_done:
         await _housekeep_expired_purchases(db, subscription, now=current_time)
 
-    # [Форк] Продление/смена тарифа = момент вернуть сквады, погашенные по лимиту. Мутируем
-    # только поля (без panel I/O) — последующий push вызывателя (update_remnawave_user,
-    # sync_squads=True по умолчанию) пропагирует полный список сквадов + тарифный лимит.
-    if days > 0:
-        from app.services import expire_squad_service, traffic_limit_squad_service
-
-        traffic_limit_squad_service.apply_restore_fields(subscription)
-        # [Форк] Аналогично вернуть сквады, отложенные при истечении (A/B) + очистить free-окно.
-        expire_squad_service.apply_restore_fields(subscription)
-
     subscription.updated_at = current_time
 
     if commit:
@@ -1492,50 +1437,6 @@ async def extend_subscription(
                 )
         except Exception as trial_err:
             logger.warning('Failed to deactivate trials on extend', error=trial_err)
-
-    # [Форк] Уведомление при выходе из free-окна: если продление вывело подписку из
-    # бесплатного доступа — сообщаем пользователю, что нужно обновить подписку в приложении.
-    if _was_in_free_window and days > 0:
-        try:
-            from app.database.crud.user import get_user_by_id
-            from app.localization.texts import get_texts
-            from app.services.notification_delivery_service import notification_delivery_service
-            from app.utils.miniapp_buttons import build_miniapp_or_callback_button
-
-            user = await get_user_by_id(db, subscription.user_id)
-            if user:
-                texts = get_texts(user.language)
-                message = texts.get('SUBSCRIPTION_RENEWED_FROM_FREE')
-                if message:
-                    from aiogram.types import InlineKeyboardMarkup
-
-                    keyboard = InlineKeyboardMarkup(
-                        inline_keyboard=[
-                            [
-                                build_miniapp_or_callback_button(
-                                    text='🔄 Обновить подписку',
-                                    callback_data='refresh_subscription',
-                                )
-                            ],
-                        ]
-                    )
-                    await notification_delivery_service.send_notification(
-                        user=user,
-                        text=message,
-                        parse_mode='HTML',
-                        reply_markup=keyboard,
-                    )
-                    logger.info(
-                        '📧 Отправлено уведомление о необходимости обновить подписку (выход из free-окна)',
-                        subscription_id=subscription.id,
-                        user_id=user.id,
-                    )
-        except Exception as notify_err:
-            logger.warning(
-                'Не удалось отправить уведомление о выходе из free-окна',
-                subscription_id=subscription.id,
-                error=notify_err,
-            )
 
     logger.info('✅ Подписка продлена', end_date=subscription.end_date)
     logger.info('📊 Новые параметры подписки', status=subscription.status, end_date=subscription.end_date)
@@ -1599,14 +1500,6 @@ async def add_subscription_traffic(db: AsyncSession, subscription: Subscription,
     from app.services.recurrent_amount import sync_recurrent_bindings_after_price_change
 
     await sync_recurrent_bindings_after_price_change(db, subscription.id)
-
-    # [Форк] Докупка трафика — момент вернуть сквады, погашенные по лимиту. Единая choke-точка
-    # для всех входов докупки (бот/miniapp/админка/Web API/автооплата). restore_squads
-    # само-гардируется (мгновенный выход, если гасить нечего) и сам пушит сквады+лимит на панель.
-    from app.services import traffic_limit_squad_service
-
-    if traffic_limit_squad_service.has_disabled_squads(subscription):
-        await traffic_limit_squad_service.restore_squads(db, subscription, reason='traffic_topup')
 
     return subscription
 
@@ -1867,14 +1760,6 @@ async def reactivate_subscription(db: AsyncSession, subscription: Subscription, 
         await db.commit()
         await db.refresh(subscription)
 
-    # [Форк] Реактивация мимо extend (повторная подписка на канал, webhook enable): подписка
-    # снова активна по времени — вернуть реальные сквады, отложенные при истечении, и запушить
-    # их на панель. Само-гардируется (мгновенный выход, если восстанавливать нечего).
-    from app.services import expire_squad_service
-
-    if expire_squad_service.has_expire_disabled_squads(subscription):
-        await expire_squad_service.restore_squads(db, subscription, reason='reactivate_subscription')
-
     logger.info(
         '✅ Подписка реактивирована',
         subscription_id=subscription.id,
@@ -1929,12 +1814,6 @@ async def get_expired_subscriptions(db: AsyncSession) -> list[Subscription]:
                 ~and_(
                     Tariff.is_daily.is_(True),
                     Subscription.is_daily_paused.is_(False),
-                ),
-                # [Форк] Во free-окне (expire_squad_service ветка B) end_date в прошлом, но
-                # доступ ещё активен панельно — не отдаём такие подписки на plain-expire.
-                or_(
-                    Subscription.expire_free_until.is_(None),
-                    Subscription.expire_free_until <= datetime.now(UTC),
                 ),
             )
         )
@@ -2460,24 +2339,7 @@ async def check_and_update_subscription_status(db: AsyncSession, subscription: S
         )
         return subscription
 
-    # [Форк] Во free-окне (expire_squad_service ветка B) end_date в прошлом, но доступ ещё
-    # активен панельно — не флипаем в EXPIRED, иначе оборвём free-сквад.
-    from app.services import expire_squad_service as _ess
-
-    is_free_window = _ess.is_free_window_active(subscription, now=current_time)
-
-    # [Форк] Ветка A: если фича снятия сквадов применима (включена + есть что снимать), НЕ флипаем
-    # статус здесь. Прямой флип в EXPIRED обходит handle_expiration → сквады остаются висеть на
-    # панели, а быстрый сканер (_check_expire_squads) отбраковывает уже-EXPIRED подписку по гарду
-    # статуса. Отдаём переход сканеру, он снимет сквады и выставит EXPIRED сам (≤ интервал сканера).
-    should_defer_to_scanner = _ess.should_handle_on_expiry(subscription)
-
-    if (
-        subscription.status == SubscriptionStatus.ACTIVE.value
-        and subscription.end_date <= current_time
-        and not is_free_window
-        and not should_defer_to_scanner
-    ):
+    if subscription.status == SubscriptionStatus.ACTIVE.value and subscription.end_date <= current_time:
         # Детальное логирование для отладки проблемы с деактивацией
         time_diff = current_time - subscription.end_date
         logger.warning(

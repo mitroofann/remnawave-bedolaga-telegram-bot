@@ -966,6 +966,8 @@ async def get_open_grace_subscription_ids(db: AsyncSession) -> set[int]:
 async def lock_grace_sensitive_panel_updates(
     db: AsyncSession,
     subscription_ids: Sequence[int],
+    *,
+    force_guard: bool = False,
 ) -> set[int]:
     """Serialize an outbound panel PATCH with grace creation/reconciliation.
 
@@ -974,7 +976,7 @@ async def lock_grace_sensitive_panel_updates(
     and then commit or roll back, otherwise the check and PATCH are not atomic
     with respect to grace.
     """
-    if grace_access_runtime.mode in (GraceAccessMode.DISABLED, GraceAccessMode.OBSERVE):
+    if not force_guard and grace_access_runtime.mode in (GraceAccessMode.DISABLED, GraceAccessMode.OBSERVE):
         # Non-mutating grace: локи не берём и оверлеи не защищаем — вызывающие
         # идут прямым панельным путём, как до фичи. Остаточные открытые сессии
         # в этих режимах отрапортованы CRITICAL-логом на старте runtime.
@@ -1055,7 +1057,7 @@ async def apply_recovered_grace_update_locked(
 
 
 @asynccontextmanager
-async def grace_sensitive_panel_update(subscription_id: int):
+async def grace_sensitive_panel_update(subscription_id: int, *, force_guard: bool = False):
     """Hold a grace lock and expose billing state read only after lock acquisition.
 
     Callers must build the Remnawave payload from ``lease.subscription`` rather
@@ -1066,7 +1068,11 @@ async def grace_sensitive_panel_update(subscription_id: int):
     async with grace_access_runtime._locks.hold(subscription_id):
         async with AsyncSessionLocal() as guard_db:
             async with guard_db.begin():
-                open_ids = await lock_grace_sensitive_panel_updates(guard_db, (subscription_id,))
+                open_ids = await lock_grace_sensitive_panel_updates(
+                    guard_db,
+                    (subscription_id,),
+                    force_guard=force_guard,
+                )
                 result = await guard_db.execute(
                     select(Subscription)
                     .options(

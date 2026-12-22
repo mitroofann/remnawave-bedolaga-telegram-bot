@@ -47,7 +47,6 @@ from app.database.models import (
     User,
     UserPromoGroup,
     UserStatus,
-    _aware,
 )
 from app.external.remnawave_api import (
     RemnaWaveAPIError,
@@ -56,7 +55,6 @@ from app.external.remnawave_api import (
     is_user_not_found_error,
 )
 from app.localization.texts import get_texts
-from app.services import traffic_limit_squad_service
 from app.services.grace_access_runtime import update_panel_user_grace_safe
 from app.services.notification_delivery_service import (
     NotificationType,
@@ -75,48 +73,6 @@ from app.utils.subscription_utils import (
     resolve_hwid_device_limit_for_payload,
 )
 from app.utils.timezone import format_local_datetime
-
-
-async def _can_try_auto_extend_later(subscription) -> bool:
-    """Проверяет, может ли подписка быть автопродлена позже.
-
-    Автопродление требует:
-    1. Статус EXPIRED (не TRIAL, не DISABLED)
-    2. autopay_enabled=True (пользователь явно включил)
-    3. Истекла ≤ 30 дней назад
-    4. Тариф активен и имеет периоды продления
-
-    Если все условия выполняются — не выдаём free-окно сейчас,
-    дадим try_auto_extend_expired_after_topup шанс продлить при пополнении.
-    """
-    from app.database.models import SubscriptionStatus
-
-    # Условие 1: статус должен быть EXPIRED
-    if subscription.status != SubscriptionStatus.EXPIRED.value:
-        return False
-
-    # Условие 2: не триал
-    if getattr(subscription, 'is_trial', None) is not False:
-        return False
-
-    # Условие 3: autopay включён пользователем
-    if not bool(getattr(subscription, 'autopay_enabled', False)):
-        return False
-
-    # Условие 4: истекла ≤ 30 дней назад
-    if subscription.end_date is None:
-        return False
-    expired_delta = datetime.now(UTC) - subscription.end_date
-    if expired_delta.days > 30:
-        return False
-
-    # Условие 5: тариф активен (если есть)
-    tariff = getattr(subscription, 'tariff', None)
-    if tariff is not None and not getattr(tariff, 'is_active', True):
-        return False
-
-    # Все условия выполнены — есть шанс автопродления
-    return True
 
 
 def resolve_autopay_period_candidate(candidate, tariff) -> int | None:
@@ -251,7 +207,6 @@ class MonitoringService:
         self._notified_users: set[str] = set()
         self._last_cleanup = datetime.now(UTC)
         self._sla_task = None
-        self._expire_squads_task = None
         self._stale_sub_task = None
         # In-memory fallback состояния уведомлений об ошибке автоплатежа (на случай
         # недоступности Redis). Ключ — (subscription_id, cycle_token=int(end_date.timestamp())).
@@ -400,12 +355,6 @@ class MonitoringService:
             logger.error('Не удалось запустить SLA-мониторинг', error=e)
 
         try:
-            if not self._expire_squads_task or self._expire_squads_task.done():
-                self._expire_squads_task = asyncio.create_task(self._expire_squads_loop())
-        except Exception as e:
-            logger.error('Не удалось запустить мониторинг истечения сквадов', error=e)
-
-        try:
             if not self._stale_sub_task or self._stale_sub_task.done():
                 self._stale_sub_task = asyncio.create_task(self._stale_sub_loop())
         except Exception as e:
@@ -426,33 +375,10 @@ class MonitoringService:
         try:
             if self._sla_task and not self._sla_task.done():
                 self._sla_task.cancel()
-            if self._expire_squads_task and not self._expire_squads_task.done():
-                self._expire_squads_task.cancel()
             if self._stale_sub_task and not self._stale_sub_task.done():
                 self._stale_sub_task.cancel()
         except Exception:
             pass
-
-    async def _expire_squads_loop(self):
-        try:
-            interval_seconds = max(10, int(getattr(settings, 'EXPIRE_SQUADS_CHECK_INTERVAL_SECONDS', 60)))
-        except Exception:
-            interval_seconds = 60
-
-        while self.is_running:
-            try:
-                async with AsyncSessionLocal() as db:
-                    try:
-                        await self._check_expire_squads(db)
-                        await db.commit()
-                    except Exception as error:
-                        logger.error('Ошибка в проверке истечения сквадов', error=error)
-                        await db.rollback()
-            except asyncio.CancelledError:
-                break
-            except Exception as error:
-                logger.error('Ошибка в цикле проверки истечения сквадов', error=error)
-            await asyncio.sleep(interval_seconds)
 
     async def _stale_sub_loop(self):
         """[Форк] Цикл суточной проверки «несвежих» подписок (NOTIFY_STALE_SUB_*).
@@ -532,7 +458,6 @@ class MonitoringService:
                 await self._check_trial_expiring_soon(db)
                 await self._check_trial_channel_subscriptions(db)
                 await self._check_expired_subscription_followups(db)
-                await self._check_traffic_limit_squads(db)
                 await self._check_traffic_warnings(db)
                 await self._check_low_balance_alerts(db)
                 await self._retry_stuck_guest_purchases(db)
@@ -689,49 +614,9 @@ class MonitoringService:
                 # Capture tariff name before expire_subscription's db.refresh() expires the relationship
                 _tariff_name = subscription.tariff.name if getattr(subscription, 'tariff', None) else None
 
+                await expire_subscription(db, subscription)
+
                 user = await get_user_by_id(db, subscription.user_id)
-
-                # [Форк] Фича снятия сквадов при истечении. Если применима — снимаем сквады (A)
-                # или выдаём free-сквад (B) через handle_expiration; иначе штатный expire.
-                # Ветка B держит статус ACTIVE (free-окно), уведомление шлёт вебхук
-                # _handle_user_expired; ветка A сама выставляет EXPIRED.
-                from app.services import expire_squad_service as _ess
-
-                handled_by_expire_squad = False
-
-                # [Форк] Free-окно — последний рубеж: не выдаём его, если есть шанс автопродления.
-                # Автопродление требует autopay_enabled=True и статуса EXPIRED; если мы сейчас
-                # выдадим free-окно (статус ACTIVE + expire_free_until), try_auto_extend_expired_after_topup
-                # пропустит эту подписку (status != EXPIRED). Проверяем условия автопродления ДО выдачи free.
-                can_auto_extend = await _can_try_auto_extend_later(subscription)
-                if can_auto_extend:
-                    logger.info(
-                        'expire-squad: пропуск free-окна — подписка подходит под автопродление',
-                        subscription_id=subscription.id,
-                        user_id=subscription.user_id,
-                        autopay_enabled=getattr(subscription, 'autopay_enabled', None),
-                    )
-                    # Не снимаем сквады и не выдаём free — пусть мониторинг выставит EXPIRED,
-                    # а try_auto_extend_expired_after_topup попробует продлить при пополнении.
-                    handled_by_expire_squad = False
-
-                if not handled_by_expire_squad and _ess.should_handle_on_expiry(subscription):
-                    try:
-                        handled_by_expire_squad = await _ess.handle_expiration(db, user, subscription)
-                    except Exception as _ess_err:
-                        logger.error(
-                            'expire-squad: ошибка обработки истечения в мониторинге',
-                            subscription_id=subscription.id,
-                            error=_ess_err,
-                        )
-
-                if not handled_by_expire_squad:
-                    await expire_subscription(db, subscription)
-
-                # [Форк] Ветка B (free-окно активно): доступ продолжается — шлём уведомление о
-                # бесплатном доступе, а НЕ «подписка истекла» (иначе введём юзера в заблуждение).
-                free_window_started = handled_by_expire_squad and _ess.is_free_window_active(subscription)
-
                 if user and self.bot:
                     from app.utils.notification_prefs import is_subscription_expiry_enabled
 
@@ -753,24 +638,11 @@ class MonitoringService:
                         )
                         skip_notify = skip_notify or other_active.scalar_one_or_none() is not None
                     if not skip_notify:
-                        if free_window_started:
-                            await self._send_expire_free_notification(user, subscription)
-                        else:
-                            await self._send_subscription_expired_notification(
-                                user, subscription, tariff_name=_tariff_name
-                            )
+                        await self._send_subscription_expired_notification(user, subscription, tariff_name=_tariff_name)
 
-                if free_window_started:
-                    logger.info(
-                        '🟡 Подписка истекла, выдан бесплатный доступ (free-окно)',
-                        user_id=subscription.user_id,
-                        subscription_id=subscription.id,
-                    )
-                else:
-                    logger.info(
-                        "🔴 Подписка пользователя истекла и статус изменен на 'expired'",
-                        user_id=subscription.user_id,
-                    )
+                logger.info(
+                    "🔴 Подписка пользователя истекла и статус изменен на 'expired'", user_id=subscription.user_id
+                )
 
             if expired_subscriptions:
                 await self._log_monitoring_event(
@@ -824,8 +696,6 @@ class MonitoringService:
             current_time = datetime.now(UTC)
             is_active = subscription.status == SubscriptionStatus.ACTIVE.value and subscription.end_date > current_time
 
-            from app.services import expire_squad_service as _ess
-
             if subscription.status == SubscriptionStatus.ACTIVE.value and subscription.end_date <= current_time:
                 # Суточные подписки управляются DailySubscriptionService — не экспайрим
                 tariff = getattr(subscription, 'tariff', None)
@@ -834,19 +704,10 @@ class MonitoringService:
                     and getattr(tariff, 'is_daily', False)
                     and not getattr(subscription, 'is_daily_paused', False)
                 )
-                # [Форк] Во free-окне (expire_squad_service ветка B) end_date уже в прошлом, но
-                # доступ через free-сквад ещё активен панельно — не флипаем в EXPIRED.
-                is_free_window = _ess.is_free_window_active(subscription, now=current_time)
-                # [Форк] Ветка A: применима фича снятия сквадов — не флипаем здесь, иначе прямой
-                # флип обойдёт handle_expiration и сквады останутся висеть. Отдаём переход сканеру.
-                should_defer_to_scanner = _ess.should_handle_on_expiry(subscription)
-                if is_active_daily or is_free_window or should_defer_to_scanner:
+                if is_active_daily:
                     logger.debug(
-                        'update_remnawave_user: пропуск expire (суточная/free-окно/ветка A)',
+                        'update_remnawave_user: пропуск expire для суточной подписки',
                         subscription_id=subscription.id,
-                        is_active_daily=is_active_daily,
-                        is_free_window=is_free_window,
-                        should_defer_to_scanner=should_defer_to_scanner,
                     )
                 else:
                     subscription.status = SubscriptionStatus.EXPIRED.value
@@ -872,10 +733,7 @@ class MonitoringService:
                     # _gb_to_bytes живёт в SubscriptionService — у MonitoringService своего
                     # никогда не было, и self._gb_to_bytes ронял весь метод AttributeError-ом
                     # ещё до запроса в панель (молча гасился общим except → return None).
-                    # [Форк] пока сквады погашены по лимиту трафика — пушим поднятый панельный
-                    # лимит (used+буфер), иначе рутинный sync вернёт тарифный лимит и панель
-                    # снова выбьет юзера в LIMITED (зацикливание).
-                    traffic_limit_bytes=traffic_limit_squad_service.panel_traffic_limit_bytes(subscription),
+                    traffic_limit_bytes=self.subscription_service._gb_to_bytes(subscription.traffic_limit_gb),
                     traffic_limit_strategy=get_traffic_reset_strategy(subscription.tariff),
                     description=settings.format_remnawave_user_description(
                         full_name=user.full_name, username=user.username, telegram_id=user.telegram_id
@@ -2048,62 +1906,6 @@ class MonitoringService:
             )
             return False
 
-    async def _send_expire_free_notification(self, user: User, subscription: Subscription) -> bool:
-        """[Форк] Уведомление о выдаче бесплатного доступа при истечении (ветка B).
-
-        Шлётся из мониторинга, когда free-окно активировано не вебхуком (single-tariff/лаг).
-        Формат — тот же ключ WEBHOOK_SUB_EXPIRE_FREE, что и в вебхуке.
-        """
-        try:
-            if not user.telegram_id:
-                return False
-
-            from app.database.models import _aware
-            from app.handlers.subscription.devices import get_servers_display_names
-
-            texts = get_texts(user.language)
-            free_squads = list(subscription.connected_squads or [])
-            server_names = await get_servers_display_names(free_squads)
-
-            days = 0
-            until = _aware(getattr(subscription, 'expire_free_until', None))
-            if until is not None:
-                days = max((until - datetime.now(UTC)).days, 0)
-
-            message = texts.t('WEBHOOK_SUB_EXPIRE_FREE', '').format(server_names=server_names, days_left=str(days))
-            if not message:
-                return False
-
-            from aiogram.types import InlineKeyboardMarkup
-
-            extend_callback = f'se:{subscription.id}' if settings.is_multi_tariff_enabled() else 'subscription_extend'
-            keyboard = InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [build_miniapp_or_callback_button(text='💎 Продлить подписку', callback_data=extend_callback)],
-                ]
-            )
-
-            await self._send_message_with_logo(
-                chat_id=user.telegram_id,
-                text=message,
-                parse_mode='HTML',
-                reply_markup=keyboard,
-            )
-            return True
-
-        except (TelegramForbiddenError, TelegramBadRequest) as exc:
-            if await self._handle_unreachable_user(user, exc, 'уведомление о бесплатном доступе'):
-                return True
-            logger.error(
-                'Ошибка Telegram API при отправке уведомления о бесплатном доступе',
-                telegram_id=user.telegram_id,
-                exc=exc,
-            )
-            return False
-        except Exception as e:
-            logger.error('Ошибка отправки уведомления о бесплатном доступе', telegram_id=user.telegram_id, e=e)
-            return False
-
     async def _send_subscription_expiring_notification(
         self, user: User, subscription: Subscription, days: int, *, has_saved_card: bool = False
     ) -> bool:
@@ -2694,207 +2496,6 @@ class MonitoringService:
         except Exception:
             logger.error('Error retrying stuck PENDING_ACTIVATION guest purchases', exc_info=True)
 
-    async def _check_traffic_limit_squads(self, db: AsyncSession):
-        """[Форк] Периодический fallback гашения лимит-сквадов (независим от вебхуков/режима).
-
-        Основной путь — вебхук user.limited. Но вебхук может не приходить (не настроен,
-        лаг, single-tariff sync его не трогает), а панель уже режет юзера. Здесь ловим
-        «трафик исчерпан + тариф настроен на гашение + ещё не погашено» и гасим сквады,
-        оставляя подписку ACTIVE. Идемпотентно: уже погашенные пропускаем.
-        """
-        from app.services import traffic_limit_squad_service as _tls
-
-        if not _tls.is_enabled():
-            return
-
-        try:
-            from sqlalchemy import select
-            from sqlalchemy.orm import selectinload
-
-            from app.database.models import Subscription
-
-            result = await db.execute(
-                select(Subscription)
-                .options(selectinload(Subscription.tariff))
-                .where(
-                    Subscription.status.in_(['active', 'trial']),
-                    Subscription.traffic_limit_gb > 0,
-                )
-            )
-            subscriptions = result.scalars().all()
-
-            disabled_count = 0
-            for subscription in subscriptions:
-                # Уже погашено — пропускаем (идемпотентность).
-                if _tls.has_disabled_squads(subscription):
-                    continue
-                # Трафик действительно исчерпан?
-                limit = subscription.traffic_limit_gb or 0
-                used = subscription.traffic_used_gb or 0.0
-                if limit <= 0 or used < limit - 0.01:
-                    continue
-                # Тариф настроен на гашение и есть что гасить?
-                if not _tls.squads_to_disable(subscription):
-                    continue
-
-                try:
-                    if await _tls.disable_for_subscription_id(db, subscription.id):
-                        disabled_count += 1
-                except Exception as disable_err:
-                    logger.error(
-                        'traffic-limit-squad: ошибка гашения в мониторинге',
-                        subscription_id=subscription.id,
-                        error=disable_err,
-                    )
-
-            if disabled_count:
-                logger.info('traffic-limit-squad: погашено сквадов в мониторинге', count=disabled_count)
-        except Exception as e:
-            logger.error('Ошибка проверки лимит-сквадов трафика', error=e)
-
-    async def _check_expire_squads(self, db: AsyncSession):
-        """[Форк] Периодический fallback снятия сквадов при истечении + завершение free-окна.
-
-        Две задачи (независимо от вебхуков/режима):
-        (а) fallback — ACTIVE-подписки с прошедшим end_date, ещё не обработанные фичей →
-            handle_expiration (ветка A снимет все сквады + EXPIRED, ветка B выдаст free-сквад);
-        (б) finalize — подписки с истёкшим free-окном (expire_free_until <= now) →
-            finalize_expired (снять free-сквад, перевести в EXPIRED).
-        Идемпотентно. См. expire_squad_service.
-        """
-        from app.services import expire_squad_service as _ess
-
-        if not _ess.is_enabled():
-            return
-
-        try:
-            from sqlalchemy import or_, select
-            from sqlalchemy.orm import selectinload
-
-            from app.database.models import Subscription
-
-            now = datetime.now(UTC)
-
-            result = await db.execute(
-                select(Subscription)
-                .options(selectinload(Subscription.tariff))
-                .where(
-                    and_(
-                        or_(
-                            # (а) ещё живые по статусу, но истёкшие по дате — кандидаты на обработку
-                            Subscription.status.in_(['active', 'trial']),
-                            # (б) уже с активной фичей (free-окно или отложенные сквады)
-                            Subscription.expire_free_until.isnot(None),
-                        ),
-                        # Сужаем на стороне БД: сканер крутится раз в минуту, поэтому
-                        # тянем только реальных кандидатов — истёкшие по дате (а) или с
-                        # завершившимся free-окном (б), а не всю активную базу.
-                        or_(
-                            Subscription.end_date <= now,
-                            Subscription.expire_free_until <= now,
-                        ),
-                    )
-                )
-            )
-            subscriptions = result.scalars().all()
-
-            handled_count = 0
-            finalized_count = 0
-            for subscription in subscriptions:
-                try:
-                    # (б) free-окно истекло → завершаем (снимаем free-сквад, EXPIRED).
-                    until = _aware(getattr(subscription, 'expire_free_until', None))
-                    if until is not None and until <= now:
-                        if await _ess.finalize_expired(db, subscription):
-                            finalized_count += 1
-                        continue
-
-                    # Пока free-окно активно — ничего не делаем.
-                    if _ess.is_free_window_active(subscription, now=now):
-                        continue
-
-                    # Уже обработана (сквады отложены) — идемпотентно пропускаем.
-                    if _ess.has_expire_disabled_squads(subscription):
-                        continue
-
-                    # (а) истекла по дате, но фича ещё не применена → обработать.
-                    end = _aware(subscription.end_date)
-                    if end is None or end > now:
-                        continue
-                    if subscription.status not in ('active', 'trial'):
-                        continue
-                    if not _ess.should_handle_on_expiry(subscription):
-                        continue
-
-                    if await _ess.handle_expiration_by_id(db, subscription.id):
-                        handled_count += 1
-                        # [Форк] Быстрый сканер — единственный владелец этого перехода
-                        # (в часовом цикле он больше не вызывается), а вебхук мог не прийти.
-                        # Значит уведомить обязаны здесь: ветка B → «бесплатный доступ»,
-                        # ветка A → «подписка истекла». Повторные сканы сюда не доходят
-                        # (guard has_expire_disabled_squads выше), так что дублей нет.
-                        try:
-                            await self._notify_expire_handled(db, subscription)
-                        except Exception as notify_err:
-                            logger.error(
-                                'expire-squad: ошибка уведомления в сканере',
-                                subscription_id=subscription.id,
-                                error=notify_err,
-                            )
-                except Exception as handle_err:
-                    logger.error(
-                        'expire-squad: ошибка обработки в мониторинге',
-                        subscription_id=subscription.id,
-                        error=handle_err,
-                    )
-
-            if handled_count or finalized_count:
-                logger.info(
-                    'expire-squad: обработано в мониторинге',
-                    handled=handled_count,
-                    finalized=finalized_count,
-                )
-        except Exception as e:
-            logger.error('Ошибка проверки снятия сквадов при истечении', error=e)
-
-    async def _notify_expire_handled(self, db: AsyncSession, subscription: Subscription):
-        """[Форк] Уведомить юзера после обработки истечения быстрым сканером.
-
-        Быстрый сканер — единственный владелец первого перехода (в часовом цикле
-        ``_check_expire_squads`` больше не вызывается), поэтому уведомление, которое раньше
-        слал часовой ``_check_expired_subscriptions``, теперь обязано уйти отсюда.
-        Ветка B (free-окно активно) → «бесплатный доступ»; ветка A → «подписка истекла».
-        Мульти-тариф: не шлём, если у юзера есть другая ACTIVE-подписка.
-        """
-        from app.services import expire_squad_service as _ess
-
-        if not self.bot:
-            return
-
-        user = await get_user_by_id(db, subscription.user_id)
-        if not user:
-            return
-
-        if settings.is_multi_tariff_enabled():
-            other_active = await db.execute(
-                select(Subscription.id)
-                .where(
-                    Subscription.user_id == user.id,
-                    Subscription.id != subscription.id,
-                    Subscription.status == SubscriptionStatus.ACTIVE.value,
-                    Subscription.end_date > datetime.now(UTC),
-                )
-                .limit(1)
-            )
-            if other_active.scalar_one_or_none() is not None:
-                return
-
-        if _ess.is_free_window_active(subscription):
-            await self._send_expire_free_notification(user, subscription)
-        else:
-            tariff_name = subscription.tariff.name if getattr(subscription, 'tariff', None) else None
-            await self._send_subscription_expired_notification(user, subscription, tariff_name=tariff_name)
-
     async def _check_stale_subs(self, db: AsyncSession, *, now: datetime | None = None):
         """[Форк] Суточная проверка «несвежих» подписок (NOTIFY_STALE_SUB_*).
 
@@ -2970,10 +2571,9 @@ class MonitoringService:
 
             from aiogram.types import InlineKeyboardMarkup
 
-            extend_callback = f'se:{subscription.id}' if settings.is_multi_tariff_enabled() else 'subscription_extend'
             keyboard = InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [build_miniapp_or_callback_button(text='💎 Продлить подписку', callback_data=extend_callback)],
+                    [build_subscription_extend_button('💎 Продлить подписку', subscription.id)],
                 ]
             )
 

@@ -176,6 +176,7 @@ async def main():
     version_check_task = None
     traffic_monitoring_task = None
     daily_subscription_task = None
+    legacy_squad_restore_task = None
     polling_task = None
     web_api_server = None
     telegram_webhook_enabled = False
@@ -478,6 +479,19 @@ async def main():
             except Exception as e:
                 stage.warning(f'Grace-доступ безопасно отключён из-за ошибки конфигурации: {e}')
                 logger.error('Ошибка запуска grace-доступа; основной бот продолжает работу', error=e)
+
+
+        # Migration 0122 queues canonical panel updates after restoring parked squads.
+        # This worker runs after Grace starts, defers open Grace sessions, and retries
+        # panel failures without holding up bot startup.
+        try:
+            from app.services.legacy_squad_restore_service import restore_removed_squad_panels
+
+            legacy_squad_restore_task = asyncio.create_task(
+                restore_removed_squad_panels(wait_for_grace=True), name='legacy-squad-restore'
+            )
+        except Exception as e:
+            logger.error('Не удалось запустить восстановление сквадов', error=e)
 
         async with timeline.stage(
             'Маркетинговые боты',
@@ -912,6 +926,14 @@ async def main():
             timeline.log_summary()
             summary_logged = True
         logger.info('🛑 Начинается корректное завершение работы...')
+
+        if legacy_squad_restore_task and not legacy_squad_restore_task.done():
+            logger.info('ℹ️ Остановка очереди восстановления сквадов...')
+            legacy_squad_restore_task.cancel()
+            try:
+                await legacy_squad_restore_task
+            except asyncio.CancelledError:
+                pass
 
         logger.info('ℹ️ Остановка сервиса автопроверки пополнений...')
         try:

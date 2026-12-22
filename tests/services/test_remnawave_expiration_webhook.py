@@ -170,176 +170,22 @@ async def test_user_modified_used_traffic_falls_back_to_flat_key():
     assert sub.traffic_used_gb == 2.0
 
 
-# ---------- [Форк] expire-squad через user.modified (status=EXPIRED) ----------
-
-
-async def test_user_modified_expired_triggers_expire_squads():
-    """Панель шлёт истечение как user.modified(status=EXPIRED), НЕ user.expired.
-    Хендлер должен делегировать в _handle_expire_squads (ветка A/B) и выйти сразу."""
-    from datetime import UTC, datetime, timedelta
-
-    svc = _service()
-    svc._handle_expire_squads = AsyncMock(return_value=True)
-    sub = MagicMock()
-    sub.id = 42
-    sub.status = 'active'
-    sub.end_date = datetime.now(UTC) - timedelta(days=1)  # реально истекла (срок в прошлом)
-    sub.is_daily_paused = False
-
-    with (
-        patch(
-            'app.services.remnawave_webhook_service.get_open_grace_subscription_ids',
-            AsyncMock(return_value=set()),
-        ),
-        patch('app.services.remnawave_webhook_service.expire_squad_service') as ess,
-        patch('app.services.remnawave_webhook_service.sa_inspect') as insp,
-    ):
-        insp.return_value.dict.get.return_value = None  # tariff → None (не суточная)
-        ess.is_free_window_active.return_value = False
-        await svc._handle_user_modified(AsyncMock(), _user(), sub, {'status': 'EXPIRED'})
-
-    svc._handle_expire_squads.assert_awaited_once()
-
-
 async def test_user_modified_stale_expired_retry_after_renewal_is_ignored():
-    """Регрессия: панель ретраит EXPIRED-событие ~19 раз со СТАРЫМ снимком (expireAt в прошлом).
-    Если бот уже продлил подписку (end_date в будущем, статус ACTIVE), запоздалый EXPIRED-ретрай
-    НЕ должен ни откатывать end_date назад, ни снова снимать сквады — иначе продление затирается."""
+    """Late panel EXPIRED retry must not roll back a committed renewal."""
     from datetime import UTC, datetime, timedelta
 
     svc = _service()
-    svc._handle_expire_squads = AsyncMock(return_value=True)
     sub = MagicMock()
     sub.id = 42
     sub.status = 'active'
     future = datetime.now(UTC) + timedelta(days=1)
     sub.end_date = future
-    sub.is_daily_paused = False
 
     with patch(
         'app.services.remnawave_webhook_service.get_open_grace_subscription_ids',
         AsyncMock(return_value=set()),
     ):
-        # Ретрай несёт старый expireAt в прошлом + status=EXPIRED.
         past_iso = (datetime.now(UTC) - timedelta(days=2)).isoformat()
         await svc._handle_user_modified(AsyncMock(), _user(), sub, {'status': 'EXPIRED', 'expireAt': past_iso})
 
-    # Сквады НЕ снимаются повторно, end_date НЕ откачен назад.
-    svc._handle_expire_squads.assert_not_awaited()
     assert sub.end_date == future
-
-
-async def test_user_modified_active_future_does_not_trigger_expire_squads():
-    """Обычный user.modified (ACTIVE, срок в будущем) НЕ должен трогать expire-squad."""
-    from datetime import UTC, datetime, timedelta
-
-    svc = _service()
-    svc._handle_expire_squads = AsyncMock(return_value=True)
-    sub = MagicMock()
-    sub.id = 42
-    sub.status = 'active'
-    sub.end_date = datetime.now(UTC) + timedelta(days=10)
-    # [Форк] явные маркеры фичи: живая подписка без отложенных сквадов и free-окна
-    sub.expire_disabled_squads = []
-    sub.expire_free_until = None
-
-    with patch(
-        'app.services.remnawave_webhook_service.get_open_grace_subscription_ids',
-        AsyncMock(return_value=set()),
-    ):
-        await svc._handle_user_modified(AsyncMock(), _user(), sub, {'status': 'ACTIVE'})
-
-    svc._handle_expire_squads.assert_not_awaited()
-
-
-# ---------- [Форк] разрыв петли ре-пушей expire-squad ----------
-
-
-async def test_handle_expire_squads_skips_repush_on_own_push_echo():
-    """Регрессия (шторм ~100 user.modified/сек): подписка уже обработана (expire_disabled_squads
-    заполнены) и МЫ САМИ недавно пушили expire-состояние (маркер _recent_expire_pushes) → входящий
-    EXPIRED это эхо нашего же push. Не перепушиваем (иначе петля), но возвращаем True, чтобы штатный
-    EXPIRED не сработал."""
-    from datetime import UTC, datetime
-
-    svc = _service()
-    sub = MagicMock()
-    sub.id = 42
-    # МЫ сами только что пушили expire-состояние → echo-окно открыто.
-    svc._recent_expire_pushes = {42: datetime.now(UTC)}
-
-    with patch('app.services.remnawave_webhook_service.expire_squad_service') as ess:
-        ess.is_enabled.return_value = True
-        ess.has_expire_disabled_squads.return_value = True  # already_handled
-        ess.handle_expiration = AsyncMock(return_value=True)
-
-        handled = await svc._handle_expire_squads(AsyncMock(), _user(), sub, {'status': 'EXPIRED'})
-
-    assert handled is True
-    ess.handle_expiration.assert_not_awaited()  # ре-пуш НЕ выполнен — петля разорвана
-
-
-async def test_handle_expire_squads_not_muted_by_routine_sync():
-    """КЛЮЧЕВАЯ регрессия ветки B: рутинный user.modified (панельный синк) за <60с до подлинного
-    истечения штампует generic last_webhook_update_at, но НЕ наш _recent_expire_pushes. Раньше
-    echo-guard читал generic-штамп и молча глушил ветку A/B. Теперь — НЕ глушит: подлинное
-    истечение обрабатывается (handle_expiration вызывается)."""
-    from datetime import UTC, datetime
-
-    svc = _service()
-    sub = MagicMock()
-    sub.id = 42
-    # Рутинный синк недавно трогал подписку (generic-штамп взведён)...
-    sub.last_webhook_update_at = datetime.now(UTC)
-    # ...но МЫ сами expire ещё не пушили — маркер пуст.
-    svc._recent_expire_pushes = {}
-
-    with patch('app.services.remnawave_webhook_service.expire_squad_service') as ess:
-        ess.is_enabled.return_value = True
-        ess.has_expire_disabled_squads.return_value = True  # already_handled (сквады отложены)
-        ess.resolve_free_squads.return_value = []
-        ess.handle_expiration = AsyncMock(return_value=True)
-
-        handled = await svc._handle_expire_squads(AsyncMock(), _user(), sub, {'status': 'EXPIRED'})
-
-    assert handled is True
-    ess.handle_expiration.assert_awaited_once()  # НЕ заглушено рутинным синком
-
-
-async def test_handle_expire_squads_still_repushes_after_echo_window():
-    """Вне echo-окна (мы давно не пушили) ре-пуш ВЫПОЛНЯЕТСЯ — фича самолечится."""
-    svc = _service()
-    sub = MagicMock()
-    sub.id = 42
-    svc._recent_expire_pushes = {}  # мы не пушили → echo-окно закрыто
-
-    with patch('app.services.remnawave_webhook_service.expire_squad_service') as ess:
-        ess.is_enabled.return_value = True
-        ess.has_expire_disabled_squads.return_value = True
-        ess.resolve_free_squads.return_value = []  # ветка A → без уведомления
-        ess.handle_expiration = AsyncMock(return_value=True)
-
-        handled = await svc._handle_expire_squads(AsyncMock(), _user(), sub, {'status': 'EXPIRED'})
-
-    assert handled is True
-    ess.handle_expiration.assert_awaited_once()
-
-
-async def test_handle_expire_squads_stamps_own_push_marker():
-    """После успешного нашего push маркер _recent_expire_pushes взводится → следующий эхо-EXPIRED
-    внутри окна будет пропущен (петля разорвана именно нашим push, а не любым webhook)."""
-    svc = _service()
-    sub = MagicMock()
-    sub.id = 42
-    svc._recent_expire_pushes = {}
-
-    with patch('app.services.remnawave_webhook_service.expire_squad_service') as ess:
-        ess.is_enabled.return_value = True
-        ess.has_expire_disabled_squads.return_value = True
-        ess.resolve_free_squads.return_value = []
-        ess.handle_expiration = AsyncMock(return_value=True)
-
-        await svc._handle_expire_squads(AsyncMock(), _user(), sub, {'status': 'EXPIRED'})
-
-    assert 42 in svc._recent_expire_pushes  # наш push отмечен
-    assert svc._is_recent_expire_push(42) is True

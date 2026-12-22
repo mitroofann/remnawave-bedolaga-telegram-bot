@@ -406,13 +406,6 @@ async def confirm_reset_traffic(
                     subscription_id=subscription.id,
                 )
 
-        # [Форк] Платный сброс трафика — вернуть сквады, погашенные по лимиту, сразу (не ждём
-        # user.traffic_reset вебхук). restore_squads само-гардируется и пушит сквады+лимит.
-        from app.services import traffic_limit_squad_service
-
-        if traffic_limit_squad_service.has_disabled_squads(subscription):
-            await traffic_limit_squad_service.restore_squads(db, subscription, reason='manual_traffic_reset')
-
         await create_transaction(
             db=db,
             user_id=db_user.id,

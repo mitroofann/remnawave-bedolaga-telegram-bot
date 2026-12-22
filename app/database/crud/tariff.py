@@ -220,9 +220,6 @@ async def create_tariff(
     traffic_reset_mode: str | None = None,  # DAY, WEEK, MONTH, MONTH_ROLLING, NO_RESET, None = глобальная настройка
     # Внешний сквад RemnaWave
     external_squad_uuid: str | None = None,
-    limit_disabled_squads: list[str] | None = None,
-    expire_free_squads: list[str] | None = None,
-    expire_free_days: int | None = None,
 ) -> Tariff:
     """Создает новый тариф."""
     normalized_prices = _normalize_period_prices(period_prices)
@@ -266,11 +263,6 @@ async def create_tariff(
         traffic_reset_mode=traffic_reset_mode,
         # Внешний сквад
         external_squad_uuid=external_squad_uuid,
-        # [Форк] Сквады, гасимые при исчерпании трафика
-        limit_disabled_squads=limit_disabled_squads or [],
-        # [Форк] Free-сквады при истечении + срок доступа
-        expire_free_squads=expire_free_squads or [],
-        expire_free_days=expire_free_days or 0,
     )
 
     db.add(tariff)
@@ -344,10 +336,6 @@ async def update_tariff(
     traffic_reset_mode: str | None = ...,  # ... = не передан, None = сбросить к глобальной настройке
     # Внешний сквад RemnaWave
     external_squad_uuid: str | None = ...,  # ... = не передан, None = убрать внешний сквад
-    # [Форк] Сквады, гасимые при исчерпании трафика
-    limit_disabled_squads: list[str] | None = None,
-    expire_free_squads: list[str] | None = None,
-    expire_free_days: int | None = None,
 ) -> Tariff:
     """Обновляет существующий тариф."""
     if name is not None:
@@ -433,14 +421,6 @@ async def update_tariff(
     # Внешний сквад
     if external_squad_uuid is not ...:
         tariff.external_squad_uuid = external_squad_uuid
-    # [Форк] Сквады, гасимые при исчерпании трафика
-    if limit_disabled_squads is not None:
-        tariff.limit_disabled_squads = limit_disabled_squads
-    # [Форк] Free-сквады при истечении + срок доступа
-    if expire_free_squads is not None:
-        tariff.expire_free_squads = expire_free_squads
-    if expire_free_days is not None:
-        tariff.expire_free_days = expire_free_days
 
     # Обновляем промогруппы если указаны
     if promo_group_ids is not None:
